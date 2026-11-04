@@ -1,0 +1,19 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "aozerbe"
+            }
+        ],
+        "Category": "System Information",
+        "Description": "ThinkPad fan control. Middle-click toggles auto/manual, scroll changes fan speed.",
+        "EnabledByDefault": true,
+        "Icon": "sensors-fan-symbolic",
+        "Id": "io.github.aozerbe.thinkpadfan",
+        "License": "MIT",
+        "Name": "ThinkPad Fan Control",
+        "Version": "1.0.0"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0"
+}

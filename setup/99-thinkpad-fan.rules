@@ -1,0 +1,1 @@
+ACTION=="add", SUBSYSTEM=="hwmon", ATTR{name}=="thinkpad", RUN+="/bin/sh -c 'chmod 666 /sys%p/pwm1 /sys%p/pwm1_enable'"
