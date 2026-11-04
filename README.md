@@ -84,6 +84,7 @@ than level 7 that most tools never expose.
 ```bash
 sudo install -m644 setup/thinkpad_acpi.conf /etc/modprobe.d/thinkpad_acpi.conf
 sudo install -m644 setup/99-thinkpad-fan.rules /etc/udev/rules.d/99-thinkpad-fan.rules
+sudo install -m644 setup/thinkpad-fan-tmpfiles.conf /etc/tmpfiles.d/thinkpad-fan.conf
 sudo modprobe -r thinkpad_acpi && sudo modprobe thinkpad_acpi
 sudo udevadm control --reload
 sudo udevadm trigger --subsystem-match=hwmon --action=add
@@ -91,6 +92,20 @@ sudo udevadm trigger --subsystem-match=hwmon --action=add
 
 > If `modprobe -r` says the module is in use, just reboot — the option
 > applies on load.
+
+**Arch users — initramfs caveat.** On Arch, `thinkpad_acpi` is included in
+the initramfs and loads *before* your real root mounts, so `/etc/modprobe.d`
+options don't apply until you rebuild it:
+
+```bash
+sudo mkinitcpio -P
+```
+
+Otherwise `fan_control` silently reverts to `N` on every reboot. The
+tmpfiles dropin (`z` lines) covers the matching race where the hwmon
+device appears during initramfs, before the udev rule can chmod it —
+both fixes are needed for boot persistence. On other distros where the
+module loads after real-root mount, the modprobe.d file alone suffices.
 
 Verify:
 
@@ -164,7 +179,8 @@ fanctl toggle            auto <-> manual (keeps current speed)
 
 | Symptom | Fix |
 |---|---|
-| `fanctl: pwm1 not writable` | `fan_control` isn't `Y` or the udev rule didn't apply — redo install step 1, or reboot |
+| `fanctl: pwm1 not writable` | `fan_control` isn't `Y` or perms weren't applied — redo install step 1, or reboot |
+| Works until every reboot (Arch) | Module loads inside initramfs — run `sudo mkinitcpio -P` once (see install note) |
 | Level writes "work" but RPM never changes | Your EC has fewer real speeds — measure your table (above) and edit `STEPS` |
 | Fan won't go below some RPM | Firmware floor — the EC enforces a minimum while the system is warm; nothing software can do |
 | Manual mode lost after suspend | The EC resets to `auto` on resume — middle-click or scroll to re-apply |
@@ -185,7 +201,8 @@ fanctl toggle            auto <-> manual (keeps current speed)
 ```bash
 kpackagetool6 -t Plasma/Applet -r io.github.aozerbe.thinkpadfan
 rm ~/.local/bin/fanctl
-sudo rm /etc/modprobe.d/thinkpad_acpi.conf /etc/udev/rules.d/99-thinkpad-fan.rules
+sudo rm /etc/modprobe.d/thinkpad_acpi.conf /etc/udev/rules.d/99-thinkpad-fan.rules \
+        /etc/tmpfiles.d/thinkpad-fan.conf
 sudo modprobe -r thinkpad_acpi && sudo modprobe thinkpad_acpi   # or reboot
 sudo udevadm control --reload
 ```
