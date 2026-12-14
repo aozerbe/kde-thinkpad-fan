@@ -7,8 +7,26 @@
         <entry name="pollInterval" type="Int">
             <default>2000</default>
         </entry>
-        <entry name="showRpm" type="Bool">
-            <default>false</default>
+        <entry name="panelDisplay" type="String">
+            <default>step</default>
+        </entry>
+        <entry name="animateIcon" type="Bool">
+            <default>true</default>
+        </entry>
+        <entry name="colorizeStatus" type="Bool">
+            <default>true</default>
+        </entry>
+        <entry name="enableWheel" type="Bool">
+            <default>true</default>
+        </entry>
+        <entry name="warnTemp" type="Int">
+            <default>80</default>
+        </entry>
+        <entry name="showSensorsExpanded" type="Bool">
+            <default>true</default>
+        </entry>
+        <entry name="fanctlPath" type="String">
+            <default></default>
         </entry>
     </group>
 </kcfg>

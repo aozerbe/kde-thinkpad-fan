@@ -1,38 +1,260 @@
 import QtQuick
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
-import org.kde.plasma.components as PlasmaComponents3
+import org.kde.plasma.core as PlasmaCore
 import org.kde.plasma.plasma5support as Plasma5Support
 import org.kde.plasma.plasmoid
 
 PlasmoidItem {
     id: root
 
-    property string mode: "auto"      // auto | manual | full
-    property string level: "auto"     // auto | disengaged | 0-7
+    // Telemetry state
+    property string mode: "auto"           // auto | manual | full
+    property string level: "auto"          // auto | disengaged | 0-7
+    property int stepIndex: 0
+    property int maxStep: 5
     property int rpm1: 0
     property int rpm2: 0
+    property bool hasFan2: false
+    property int maxRpm: 4800
     property int cpuTemp: 0
-    property string tempsText: ""
+    property int safeOffTemp: 80
+    property bool writable: true
+    property var stepsModel: [
+        { "index": 0, "level": "0", "hint": "Off" },
+        { "index": 1, "level": "1", "hint": "~1800 RPM" },
+        { "index": 2, "level": "2", "hint": "~2400 RPM" },
+        { "index": 3, "level": "3", "hint": "~3800 RPM" },
+        { "index": 4, "level": "7", "hint": "~3900 RPM" },
+        { "index": 5, "level": "full", "hint": "Full (~4800)" }
+    ]
+    property var tempsModel: []
     property string errorText: ""
+    property bool loaded: false
 
-    // effective speed step 0-5: 0=off 1=~1800 2=~2400 3=~3800 4=~3900 5=full(~4800)
-    readonly property int stepIndex: root.mode === "full" ? 5
-        : (isNaN(parseInt(root.level)) ? 5 : Math.min(parseInt(root.level), 4))
+    // Command coordination (single-flight write queue + coalescing)
+    property bool pollInFlight: false
+    property bool writeInFlight: false
+    property int cmdSeq: 0
+    property var queuedAction: null        // { type: "step"|"auto"|"full"|"toggle", value?: int }
 
-    toolTipMainText: i18n("Fan Control")
-    toolTipSubText: root.mode === "auto"
-        ? i18n("Auto (EC) · %1 RPM · CPU %2°C\nMiddle-click: manual · Scroll: set speed", root.rpm1, root.cpuTemp)
-        : root.mode === "full"
-        ? i18n("Full speed · %1 RPM · CPU %2°C\nMiddle-click: auto · Scroll: adjust", root.rpm1, root.cpuTemp)
-        : i18n("Manual · step %1 · %2 RPM · CPU %3°C\nMiddle-click: auto · Scroll: adjust", root.stepIndex, root.rpm1, root.cpuTemp)
+    readonly property int warnTemp: Plasmoid.configuration.warnTemp
+    readonly property bool isHot: root.cpuTemp >= root.warnTemp
+    readonly property bool isWarm: !root.isHot && root.cpuTemp >= Math.max(55, root.warnTemp - 12)
+    readonly property url fanIconUrl: Qt.resolvedUrl("../icons/fan-symbolic.svg")
 
-    function refresh() {
-        exec.connectSource("fanctl status")
+    Plasmoid.status: (root.errorText.length > 0 || !root.writable || root.isHot || root.mode !== "auto")
+        ? PlasmaCore.Types.ActiveStatus
+        : PlasmaCore.Types.PassiveStatus
+
+    toolTipMainText: i18n("ThinkPad Fan Control")
+    toolTipSubText: {
+        if (root.errorText.length > 0) {
+            return root.errorText
+        }
+        const rpmText = root.rpm1 > 0 ? i18n("%1 RPM", root.rpm1) : i18n("Off (0 RPM)")
+        const modeText = root.mode === "auto"
+            ? i18n("Auto (EC)")
+            : root.mode === "full"
+            ? i18n("Full speed")
+            : i18n("Manual · Step %1/%2", root.stepIndex, root.maxStep)
+        const actionHint = root.mode === "auto"
+            ? i18n("Middle-click: Manual · Scroll: Set speed")
+            : i18n("Middle-click: Auto · Scroll: Adjust speed")
+        return i18n("%1 · %2 · CPU %3°C\n%4", modeText, rpmText, root.cpuTemp, actionHint)
     }
 
-    function run(cmd) {
-        exec.connectSource(cmd)
+    Plasmoid.contextualActions: [
+        PlasmaCore.Action {
+            text: root.mode === "auto" ? i18n("Switch to Manual Control") : i18n("Return to Auto (EC)")
+            icon.name: root.mode === "auto" ? "configure-symbolic" : "emblem-default-symbolic"
+            enabled: root.writable
+            onTriggered: root.requestToggle()
+        },
+        PlasmaCore.Action {
+            text: i18n("Auto (EC)")
+            icon.name: "emblem-default-symbolic"
+            enabled: root.writable && root.mode !== "auto"
+            onTriggered: root.requestAuto()
+        },
+        PlasmaCore.Action {
+            text: i18n("Full Speed")
+            icon.name: "speedometer-symbolic"
+            enabled: root.writable && root.mode !== "full"
+            onTriggered: root.requestFull()
+        },
+        PlasmaCore.Action {
+            text: i18n("Refresh Now")
+            icon.name: "view-refresh-symbolic"
+            onTriggered: root.refresh(true)
+        }
+    ]
+
+    onExpandedChanged: {
+        if (root.expanded) {
+            root.refresh(true)
+        }
+    }
+
+    function shellQuote(s) {
+        return "'" + String(s).replace(/'/g, "'\\''") + "'"
+    }
+
+    function buildCommand(args, tag) {
+        const custom = (Plasmoid.configuration.fanctlPath || "").trim()
+        const base = custom.length > 0
+            ? shellQuote(custom) + " " + args
+            : "PATH=\"$HOME/.local/bin:$PATH\" fanctl " + args
+        return tag ? (base + " # " + tag) : base
+    }
+
+    function stepInfo(index) {
+        if (index >= 0 && index < root.stepsModel.length) {
+            return root.stepsModel[index]
+        }
+        return { "index": index, "level": String(index), "hint": "" }
+    }
+
+    function tempColor(temp) {
+        if (temp >= root.warnTemp) {
+            return Kirigami.Theme.negativeTextColor
+        }
+        if (temp >= Math.max(55, root.warnTemp - 12)) {
+            return Kirigami.Theme.neutralTextColor
+        }
+        if (temp <= 45) {
+            return Kirigami.Theme.positiveTextColor
+        }
+        return Kirigami.Theme.textColor
+    }
+
+    function modeAccentColor() {
+        if (root.errorText.length > 0 || !root.writable) {
+            return Kirigami.Theme.negativeTextColor
+        }
+        if (root.isHot) {
+            return Kirigami.Theme.negativeTextColor
+        }
+        if (root.mode === "full") {
+            return Kirigami.Theme.neutralTextColor
+        }
+        if (root.mode === "manual") {
+            return Kirigami.Theme.highlightColor
+        }
+        return Kirigami.Theme.textColor
+    }
+
+    function refresh(forceTemps) {
+        if (root.pollInFlight) {
+            return
+        }
+        const withTemps = forceTemps || root.expanded
+        root.pollInFlight = true
+        root.cmdSeq += 1
+        const args = withTemps ? "json --temps" : "json"
+        exec.connectSource(buildCommand(args, "poll-" + root.cmdSeq))
+    }
+
+    function enqueueAction(action, immediate) {
+        root.queuedAction = action
+        if (immediate) {
+            writeDebounce.stop()
+            flushQueuedAction()
+        } else {
+            writeDebounce.restart()
+        }
+    }
+
+    function flushQueuedAction() {
+        if (root.writeInFlight || !root.queuedAction) {
+            return
+        }
+        const action = root.queuedAction
+        root.queuedAction = null
+
+        let args = ""
+        if (action.type === "auto") {
+            args = "auto"
+        } else if (action.type === "full") {
+            args = "set full"
+        } else if (action.type === "step") {
+            args = "set " + action.value
+        } else if (action.type === "toggle") {
+            args = "toggle"
+        } else {
+            return
+        }
+
+        root.writeInFlight = true
+        root.cmdSeq += 1
+        exec.connectSource(buildCommand(args, "write-" + root.cmdSeq))
+    }
+
+    function requestStep(targetStep, immediate) {
+        if (!root.writable) {
+            return
+        }
+        const clamped = Math.max(0, Math.min(root.maxStep, Math.round(targetStep)))
+        const info = root.stepInfo(clamped)
+        root.stepIndex = clamped
+        root.mode = (info.level === "full") ? "full" : "manual"
+        root.level = info.level
+        root.errorText = ""
+        enqueueAction({ "type": "step", "value": clamped }, !!immediate)
+    }
+
+    function requestDelta(delta) {
+        if (!root.writable) {
+            return
+        }
+        requestStep(root.stepIndex + delta, false)
+    }
+
+    function requestAuto() {
+        if (!root.writable) {
+            return
+        }
+        root.mode = "auto"
+        root.level = "auto"
+        root.errorText = ""
+        enqueueAction({ "type": "auto" }, true)
+    }
+
+    function requestFull() {
+        if (!root.writable) {
+            return
+        }
+        root.mode = "full"
+        root.level = "disengaged"
+        root.stepIndex = root.maxStep
+        root.errorText = ""
+        enqueueAction({ "type": "full" }, true)
+    }
+
+    function requestManual() {
+        if (!root.writable) {
+            return
+        }
+        if (root.mode === "manual") {
+            return
+        }
+        // Keep current estimated step when taking manual control from auto,
+        // or step down one notch from full so clicking Manual actually enters manual.
+        const target = root.mode === "full"
+            ? Math.max(0, root.maxStep - 1)
+            : root.stepIndex
+        requestStep(target, true)
+    }
+
+    function requestToggle() {
+        if (!root.writable) {
+            return
+        }
+        if (root.mode === "auto") {
+            requestStep(root.stepIndex, true)
+        } else {
+            requestAuto()
+        }
     }
 
     Plasma5Support.DataSource {
@@ -42,169 +264,109 @@ PlasmoidItem {
 
         onNewData: function(sourceName, data) {
             exec.disconnectSource(sourceName)
-            if (data["exit code"] !== 0) {
-                root.errorText = (data["stderr"] || "").trim()
+            const isPoll = sourceName.indexOf("# poll-") !== -1
+            const isWrite = sourceName.indexOf("# write-") !== -1
+            const exitCode = data["exit code"]
+            const stdoutText = (data["stdout"] || "").trim()
+            const stderrText = (data["stderr"] || "").trim()
+
+            if (isPoll) {
+                root.pollInFlight = false
+                if (exitCode !== 0) {
+                    root.errorText = stderrText.length > 0
+                        ? stderrText
+                        : i18n("Could not run fanctl (exit %1). Check installation.", exitCode)
+                    return
+                }
+                // Skip overwriting optimistic state while user is actively changing speed
+                if (root.writeInFlight || writeDebounce.running || root.queuedAction !== null) {
+                    return
+                }
+                try {
+                    const parsed = JSON.parse(stdoutText)
+                    root.mode = parsed.mode || "auto"
+                    root.level = String(parsed.level !== undefined ? parsed.level : "auto")
+                    root.stepIndex = Number(parsed.step) || 0
+                    root.maxStep = Math.max(1, Number(parsed.maxStep) || 5)
+                    root.rpm1 = Number(parsed.rpm1) || 0
+                    root.rpm2 = Number(parsed.rpm2) || 0
+                    root.hasFan2 = Boolean(parsed.hasFan2)
+                    root.maxRpm = Math.max(1000, Number(parsed.maxRpm) || 4800)
+                    root.cpuTemp = Number(parsed.cpuTemp) || 0
+                    root.safeOffTemp = Number(parsed.safeOffTemp) || 80
+                    root.writable = parsed.writable !== false
+                    if (Array.isArray(parsed.steps) && parsed.steps.length > 0) {
+                        root.stepsModel = parsed.steps
+                    }
+                    if (Array.isArray(parsed.temps) && (parsed.temps.length > 0 || root.expanded)) {
+                        root.tempsModel = parsed.temps
+                    }
+                    root.loaded = true
+                    // Clear stale transient poll errors (keep write errors until next write/dismiss)
+                    if (root.errorText.indexOf("Could not run") === 0 || root.errorText.indexOf("hwmon") !== -1) {
+                        root.errorText = ""
+                    }
+                } catch (e) {
+                    root.errorText = i18n("Unexpected fanctl output: %1", stdoutText.slice(0, 120))
+                }
                 return
             }
-            root.errorText = ""
-            var out = (data["stdout"] || "").trim()
-            if (sourceName.indexOf("status") !== -1) {
-                var p = out.split(/\s+/)
-                if (p.length >= 5) {
-                    root.mode = p[0]
-                    root.level = p[1]
-                    root.rpm1 = parseInt(p[2]) || 0
-                    root.rpm2 = parseInt(p[3]) || 0
-                    root.cpuTemp = parseInt(p[4]) || 0
+
+            if (isWrite) {
+                root.writeInFlight = false
+                if (exitCode !== 0) {
+                    root.errorText = stderrText.length > 0
+                        ? stderrText
+                        : i18n("fanctl command failed (exit %1)", exitCode)
+                } else {
+                    root.errorText = ""
                 }
-                if (root.expanded)
-                    exec.connectSource("fanctl temps")
-            } else if (sourceName.indexOf("temps") !== -1) {
-                root.tempsText = out
-            } else {
-                refreshTimer.restart()
+                if (root.queuedAction !== null) {
+                    root.flushQueuedAction()
+                } else {
+                    quickRefreshTimer.restart()
+                    settleRefreshTimer.restart()
+                }
             }
         }
     }
 
     Timer {
-        interval: Plasmoid.configuration.pollInterval
+        id: pollTimer
+        interval: Math.max(500, Plasmoid.configuration.pollInterval)
         running: true
         repeat: true
         triggeredOnStart: true
-        onTriggered: root.refresh()
+        onTriggered: root.refresh(false)
     }
 
     Timer {
-        id: refreshTimer
-        interval: 350
-        onTriggered: root.refresh()
+        id: writeDebounce
+        interval: 90
+        repeat: false
+        onTriggered: root.flushQueuedAction()
     }
 
-    compactRepresentation: MouseArea {
-        id: compactMouse
-        implicitWidth: row.implicitWidth + Kirigami.Units.smallSpacing * 4
-        implicitHeight: Kirigami.Units.gridUnit * 2
-        acceptedButtons: Qt.LeftButton | Qt.MiddleButton
-        hoverEnabled: true
-
-        onClicked: function(mouse) {
-            if (mouse.button === Qt.MiddleButton)
-                root.run("fanctl toggle")
-            else
-                root.expanded = !root.expanded
-        }
-
-        onWheel: function(wheel) {
-            root.run(wheel.angleDelta.y > 0 ? "fanctl inc" : "fanctl dec")
-            wheel.accepted = true
-        }
-
-        RowLayout {
-            id: row
-            anchors.centerIn: parent
-            spacing: Kirigami.Units.smallSpacing
-
-            Kirigami.Icon {
-                source: "sensors-fan-symbolic"
-                fallback: "speedometer"
-                Layout.preferredWidth: Kirigami.Units.iconSizes.smallMedium
-                Layout.preferredHeight: Kirigami.Units.iconSizes.smallMedium
-                opacity: root.mode === "auto" ? 0.55 : 1.0
-            }
-
-            PlasmaComponents3.Label {
-                text: Plasmoid.configuration.showRpm
-                    ? root.rpm1
-                    : (root.mode === "auto" ? i18n("A")
-                        : root.mode === "full" ? i18n("F")
-                        : root.stepIndex)
-                font.bold: root.mode !== "auto"
-            }
-        }
+    Timer {
+        id: quickRefreshTimer
+        interval: 250
+        repeat: false
+        onTriggered: root.refresh(false)
     }
 
-    fullRepresentation: Item {
-        implicitWidth: Kirigami.Units.gridUnit * 20
-        implicitHeight: col.implicitHeight + Kirigami.Units.largeSpacing * 2
+    // Secondary refresh so RPM catches up after fan physically spins up/down
+    Timer {
+        id: settleRefreshTimer
+        interval: 1500
+        repeat: false
+        onTriggered: root.refresh(false)
+    }
 
-        ColumnLayout {
-            id: col
-            anchors.fill: parent
-            anchors.margins: Kirigami.Units.largeSpacing
-            spacing: Kirigami.Units.smallSpacing
+    compactRepresentation: CompactRepresentation {
+        controller: root
+    }
 
-            PlasmaComponents3.Label {
-                text: root.mode === "auto"
-                    ? i18n("Mode: Auto (firmware)")
-                    : root.mode === "full"
-                    ? i18n("Mode: Full speed · %1 RPM", root.rpm1)
-                    : i18n("Mode: Manual · step %1/5", root.stepIndex)
-                font.bold: true
-            }
-
-            PlasmaComponents3.Label {
-                text: i18n("Fan 1: %1 RPM    Fan 2: %2 RPM    CPU: %3°C",
-                           root.rpm1, root.rpm2, root.cpuTemp)
-            }
-
-            RowLayout {
-                spacing: Kirigami.Units.smallSpacing
-
-                PlasmaComponents3.Button {
-                    text: "−"
-                    enabled: root.mode !== "auto"
-                    onClicked: root.run("fanctl dec")
-                }
-
-                PlasmaComponents3.Slider {
-                    id: levelSlider
-                    Layout.fillWidth: true
-                    from: 0
-                    to: 5
-                    stepSize: 1
-                    snapMode: PlasmaComponents3.Slider.SnapAlways
-                    enabled: root.mode !== "auto"
-                    value: root.stepIndex
-                    onMoved: root.run("fanctl set " + Math.round(value))
-                }
-
-                PlasmaComponents3.Button {
-                    text: "+"
-                    enabled: root.mode !== "auto"
-                    onClicked: root.run("fanctl inc")
-                }
-            }
-
-            PlasmaComponents3.Label {
-                Layout.fillWidth: true
-                text: i18n("0 = off · 5 = ~3900 RPM · slider end = full speed (~4800)")
-                opacity: 0.6
-                wrapMode: Text.Wrap
-            }
-
-            PlasmaComponents3.Label {
-                Layout.fillWidth: true
-                visible: root.tempsText.length > 0
-                text: root.tempsText
-                font.family: "monospace"
-                opacity: 0.75
-                wrapMode: Text.Wrap
-            }
-
-            PlasmaComponents3.Button {
-                Layout.fillWidth: true
-                text: root.mode === "auto" ? i18n("Take manual control") : i18n("Back to auto")
-                onClicked: root.run("fanctl toggle")
-            }
-
-            PlasmaComponents3.Label {
-                Layout.fillWidth: true
-                visible: root.errorText.length > 0
-                text: root.errorText
-                color: Kirigami.Theme.negativeTextColor
-                wrapMode: Text.Wrap
-            }
-        }
+    fullRepresentation: FullRepresentation {
+        controller: root
     }
 }
